@@ -1,6 +1,9 @@
 name: Actions Storage Cleanup
 
 on:
+  push:
+    paths:
+      - ".github/workflows/cleanup.yml"
   schedule:
     - cron: "0 0 * * 0"
   workflow_dispatch:
