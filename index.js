@@ -68,6 +68,71 @@ dotenv.config({ path: path.join(__dirname, '.env') });
 const GOOGLE_API_KEY = process.env.GOOGLE_API_KEY;
 const DEEPSEEK_API_KEY = process.env.DEEPSEEK_API_KEY;
 
+// Validation & Startup Checks for Gemini API Key
+function validateGeminiApiKey(key) {
+  if (!key || typeof key !== 'string' || key.trim() === '') {
+    return { valid: false, status: 'missing', reason: 'Key is not set' };
+  }
+  const cleanKey = key.trim();
+  const placeholders = ['your_api_key_here', 'your_google_api_key', 'your_gemini_api_key', 'insert_key_here', 'todo', 'aizasy...'];
+  if (placeholders.includes(cleanKey.toLowerCase())) {
+    return { valid: false, status: 'placeholder', reason: 'Contains default placeholder text' };
+  }
+  if (!cleanKey.startsWith('AIza')) {
+    return { valid: false, status: 'invalid_format', reason: 'Does not start with expected prefix "AIza"' };
+  }
+  if (cleanKey.length < 35 || cleanKey.length > 45) {
+    return { valid: false, status: 'suspicious_length', reason: `Unexpected key length (${cleanKey.length} chars; expected ~39)` };
+  }
+  return {
+    valid: true,
+    status: 'valid',
+    masked: cleanKey.slice(0, 6) + '...' + cleanKey.slice(-4)
+  };
+}
+
+function checkGeminiApiKeyOnStartup() {
+  const result = validateGeminiApiKey(GOOGLE_API_KEY);
+  if (result.valid) {
+    console.log(chalk.green(`✓ Gemini API Key: Configured (${result.masked})`));
+    return result;
+  }
+
+  console.log('\n' + chalk.yellow.bold('┌────────────────────────────────────────────────────────────┐'));
+  if (result.status === 'missing') {
+    console.log(chalk.yellow.bold('│  ⚠️  GEMINI API KEY MISSING                                │'));
+  } else {
+    console.log(chalk.yellow.bold('│  ⚠️  GEMINI API KEY INVALID / PLACEHOLDER                  │'));
+  }
+  console.log(chalk.yellow.bold('└────────────────────────────────────────────────────────────┘'));
+
+  if (result.status !== 'missing') {
+    console.log(chalk.red(`Issue: ${result.reason}`));
+  }
+
+  console.log(chalk.cyan('BEX CLI ULTRA uses Google Gemini for chat, reasoning, and tools.'));
+  console.log(chalk.white('To configure your Gemini API key:'));
+  console.log(chalk.gray('  1. Get a free API key at:'));
+  console.log(chalk.cyan('     https://aistudio.google.com/app/apikey'));
+  console.log(chalk.gray('  2. Put it in a .env file:'));
+  console.log(chalk.white('     GOOGLE_API_KEY=AIzaSyYourActualKeyHere'));
+  console.log(chalk.gray('  3. Locations checked in order of priority:'));
+  console.log(chalk.gray(`     - Current directory:  ${path.join(process.cwd(), '.env')}`));
+  console.log(chalk.gray(`     - Home directory:     ${path.join(os.homedir(), '.bex.env')} or ~/.env`));
+  console.log(chalk.gray(`     - Package directory:  ${path.join(__dirname, '.env')}`));
+  console.log(chalk.gray('  4. Or set as an environment variable in your terminal:'));
+  console.log(chalk.white('     export GOOGLE_API_KEY="AIzaSy..."') + chalk.gray(' (macOS / Linux)'));
+  console.log(chalk.white('     setx GOOGLE_API_KEY "AIzaSy..."') + chalk.gray('   (Windows CMD / PowerShell)'));
+
+  if (DEEPSEEK_API_KEY) {
+    console.log(chalk.green('\nNote: DeepSeek key found. You can switch models using: /provider deepseek'));
+  }
+  console.log(chalk.gray('\nRun "npm run doctor" anytime to verify your environment setup.\n'));
+
+  return result;
+}
+
+
 let currentProvider = 'google'; // 'google' | 'deepseek'
 let history = []; // { role: 'user'|'model'|'system', content: string }
 let browser = null;
@@ -216,12 +281,7 @@ if (!isWorker) {
   console.clear();
   console.log(gradient.rainbow(figlet.textSync('BEX CLI ULTRA', { font: 'ANSI Shadow' })));
   console.log(chalk.green('Gemini‑Complete AI Terminal'));
-  if (!GOOGLE_API_KEY && !DEEPSEEK_API_KEY) {
-    console.log(chalk.red('WARNING: No API keys found. Checked:'));
-    console.log(chalk.gray(`- ${path.join(process.cwd(), '.env')}`));
-    console.log(chalk.gray(`- ${path.join(os.homedir(), '.env')}`));
-    console.log(chalk.gray(`- ${path.join(__dirname, '.env')}`));
-  }
+  checkGeminiApiKeyOnStartup();
 }
 
 let rl;
@@ -614,7 +674,10 @@ INSTRUCTIONS:
           });
           response = completion.choices[0].message.content;
         } else {
-          if (!geminiModel) throw new Error('Google API Key missing.');
+          if (!geminiModel) {
+          const val = validateGeminiApiKey(GOOGLE_API_KEY);
+          throw new Error(`Google API Key ${val.status === 'missing' ? 'missing' : 'invalid'}. Please configure GOOGLE_API_KEY in .env (get one at https://aistudio.google.com/app/apikey)`);
+        }
           const chatHistory = history.slice(0, -1).map(h => ({
             role: h.role === 'model' ? 'model' : 'user',
             parts: [{ text: (h.role === 'system' ? 'SYSTEM INFO: ' : '') + h.content }]
@@ -787,6 +850,8 @@ INSTRUCTIONS:
     console.log(chalk.cyan(`Multiline Mode: ${multilineMode ? 'ON' : 'OFF'}`));
     console.log(chalk.cyan(`Auto-execute: ${autoExecute ? 'ON' : 'OFF'}`));
     console.log(chalk.cyan(`Current Provider: ${currentProvider}`));
+    const geminiStatus = validateGeminiApiKey(GOOGLE_API_KEY);
+    console.log(chalk.cyan(`Gemini API: ${geminiStatus.valid ? chalk.green('Configured (' + geminiStatus.masked + ')') : chalk.yellow('Not configured (' + geminiStatus.status + ')')}`));
     console.log(gradient.rainbow('\n=== END STATUS ===\n'));
   },
   '/persistent': () => {
@@ -1100,7 +1165,10 @@ async function handleInput(line, isSystemPrompt = false) {
       }
 
       const callGoogle = async () => {
-        if (!geminiModel) throw new Error('Google API Key missing.');
+        if (!geminiModel) {
+          const val = validateGeminiApiKey(GOOGLE_API_KEY);
+          throw new Error(`Google API Key ${val.status === 'missing' ? 'missing' : 'invalid'}. Please configure GOOGLE_API_KEY in .env (get one at https://aistudio.google.com/app/apikey)`);
+        }
         const chatHistory = [];
         for (const h of (isSystemPrompt ? history : history.slice(0, -1))) {
           const role = h.role === 'model' ? 'model' : 'user';
@@ -1233,7 +1301,8 @@ if (!isWorker) {
     }
   }
 
-  if ((GOOGLE_API_KEY || DEEPSEEK_API_KEY) && history.length === 0) {
+  const geminiCheck = validateGeminiApiKey(GOOGLE_API_KEY);
+  if ((geminiCheck.valid || DEEPSEEK_API_KEY) && history.length === 0) {
     await handleInput('Greetings! Please introduce yourself and your capabilities.', true);
   }
   setPrompt();
