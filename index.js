@@ -96,7 +96,7 @@ async function askApproval(message) {
   if (permissionsMode === 'readonly') { console.log(chalk.red('Blocked by read-only permission mode.')); return false; }
   if (permissionsMode === 'trusted') return true;
   if (!rl) return false;
-  return new Promise(resolve => rl.question(chalk.yellow(`\n[Approval required] ${message}\nAllow? Type YES to continue: `), answer => resolve(answer.trim() === 'YES')));
+  return askLine(chalk.yellow(`\n[Approval required] ${message}\nAllow? Type YES to continue: `)).then(answer => answer.trim() === 'YES');
 }
 async function approveShellCommand(command) {
   if (permissionsMode === 'readonly') { console.log(chalk.red('Shell commands are disabled in read-only mode.')); return false; }
@@ -230,6 +230,13 @@ if (!isWorker) {
 }
 
 // Helper Functions
+let approvalPending = false;
+function askLine(question) {
+  if (!rl) return Promise.resolve('');
+  approvalPending = true;
+  return new Promise(resolve => rl.question(question, answer => { approvalPending = false; resolve(answer); }));
+}
+
 function setPrompt() {
   if (isWorker) return;
   const providerText = `[${currentProvider}${autoExecute ? ':AUTO' : ''}]`;
@@ -254,7 +261,7 @@ const commands = {
   '/permissions': async (args) => {
     const mode = (args[0] || '').toLowerCase();
     if (!['ask','readonly','trusted'].includes(mode)) { console.log(chalk.cyan('Usage: /permissions ask|readonly|trusted')); console.log(chalk.gray(`Current mode: ${permissionsMode}`)); return; }
-    if (mode === 'trusted') { if (!rl || !(await new Promise(resolve => rl.question(chalk.yellow('Switch to TRUSTED mode? Shell commands will run without confirmation. Type YES: '), answer => resolve(answer.trim() === 'YES'))))) return console.log(chalk.gray('Permission change cancelled.')); }
+    if (mode === 'trusted') { if (!rl || !(await new Promise(resolve => askLine(chalk.yellow('Switch to TRUSTED mode? Shell commands will run without confirmation. Type YES: ')).then(answer => resolve(answer.trim() === 'YES'))))) return console.log(chalk.gray('Permission change cancelled.')); }
     permissionsMode = mode;
     try { await fs.promises.mkdir(BEX_DIR, { recursive: true }); let cfg = {}; try { cfg = JSON.parse(await fs.promises.readFile(CONFIG_FILE,'utf8')); } catch {} cfg.permissions = mode; await fs.promises.writeFile(CONFIG_FILE, JSON.stringify(cfg,null,2)+'\n'); }
     catch(e) { console.log(chalk.yellow('Could not persist permissions: '+e.message)); }
@@ -474,9 +481,8 @@ const commands = {
     // Confirmation prompt with better styling
     console.log(chalk.yellow(`
 ⚠️  WARNING: This will permanently delete '${chalk.bold(file)}'`));
-    const rlConfirm = readline.createInterface({ input: process.stdin, output: process.stdout });
-    rlConfirm.question(chalk.red('Are you sure? Type the filename to confirm: '), async (answer) => {
-      rlConfirm.close();
+    const answer = await askLine(chalk.red('Are you sure? Type the filename to confirm: '));
+    {
       if (answer === file) {
         const spinner = ora('Deleting file...').start();
         try {
@@ -488,8 +494,7 @@ const commands = {
       } else {
         console.log(chalk.gray('❌ Deletion cancelled.'));
       }
-      promptUser();
-    });
+    }
   },
   '/rename': async (args) => {
     if (args.length < 2) return console.log(chalk.red('Usage: /rename <old> <new>'));
@@ -1060,9 +1065,11 @@ async function handleInput(line, isSystemPrompt = false) {
   if (!line) return;
 
   // Refresh System Instructions & Model
-  SYSTEM_INSTRUCTIONS = getSystemInstructions();
-  console.log(chalk.gray(`System instructions loaded (${SYSTEM_INSTRUCTIONS.length} chars)`));
-  if (GOOGLE_API_KEY && genAI) {
+  const freshInstructions = getSystemInstructions();
+  const instructionsChanged = freshInstructions !== SYSTEM_INSTRUCTIONS;
+  SYSTEM_INSTRUCTIONS = freshInstructions;
+  if (instructionsChanged) console.log(chalk.gray(`System instructions loaded (${SYSTEM_INSTRUCTIONS.length} chars)`));
+  if (GOOGLE_API_KEY && genAI && (instructionsChanged || !geminiModel)) {
     geminiModel = genAI.getGenerativeModel({
       model: 'gemini-2.5-flash-lite',
       systemInstruction: SYSTEM_INSTRUCTIONS
@@ -1094,10 +1101,16 @@ async function handleInput(line, isSystemPrompt = false) {
 
       const callGoogle = async () => {
         if (!geminiModel) throw new Error('Google API Key missing.');
-        const chatHistory = (isSystemPrompt ? history : history.slice(0, -1)).map(h => ({
-          role: h.role === 'model' ? 'model' : 'user',
-          parts: [{ text: (h.role === 'system' ? 'SYSTEM INFO: ' : '') + h.content }]
-        }));
+        const chatHistory = [];
+        for (const h of (isSystemPrompt ? history : history.slice(0, -1))) {
+          const role = h.role === 'model' ? 'model' : 'user';
+          const text = (h.role === 'system' ? 'SYSTEM INFO: ' : '') + h.content;
+          const last = chatHistory[chatHistory.length - 1];
+          if (last && last.role === role) last.parts[0].text += '\n\n' + text;
+          else chatHistory.push({ role, parts: [{ text }] });
+        }
+        while (chatHistory.length && chatHistory[0].role !== 'user') chatHistory.shift();
+        if (chatHistory.length && chatHistory[chatHistory.length - 1].role === 'user') chatHistory.push({ role: 'model', parts: [{ text: 'Understood.' }] });
         
         // Attach image if pending
         let parts = [{ text: line }];
@@ -1191,6 +1204,8 @@ if (fs.existsSync(MEMORY_FILE)) {
 }
 
 // Startup Sequence
+commands['/exit'] = commands['/quit'];
+
 if (!isWorker) {
   (async () => {
   // Auto-connect/start local MCP server
@@ -1226,12 +1241,16 @@ if (!isWorker) {
   process.stdin.resume();
   })();
 
-  rl.on('line', async line => {
-    try {
-      await handleInput(line);
-    } catch (e) {
-      console.log(chalk.red(`Unexpected error: ${e.message}`));
-    }
-    promptUser();
+  let inputQueue = Promise.resolve();
+  rl.on('line', line => {
+    if (approvalPending) return;
+    inputQueue = inputQueue.then(async () => {
+      try {
+        await handleInput(line);
+      } catch (e) {
+        console.log(chalk.red(`Unexpected error: ${e.message}`));
+      }
+      promptUser();
+    });
   });
 }
