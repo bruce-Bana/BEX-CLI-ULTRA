@@ -19,6 +19,12 @@ import open from 'open';
 import mime from 'mime-types';
 import Table from 'cli-table3';
 import { highlight } from 'cardinal';
+import crypto from 'crypto';
+import { isDangerousCommand, cleanEnv } from './src/safety.js';
+import { saveCheckpoint } from './src/checkpoints.js';
+import { createTools } from './src/tools.js';
+import { runAgent } from './src/harness.js';
+import { listAgents, readAgent } from './src/context.js';
 
 const execAsync = util.promisify(exec);
 
@@ -68,13 +74,16 @@ dotenv.config({ path: path.join(__dirname, '.env') });
 const GOOGLE_API_KEY = process.env.GOOGLE_API_KEY;
 const DEEPSEEK_API_KEY = process.env.DEEPSEEK_API_KEY;
 
-let currentProvider = 'google'; // 'google' | 'deepseek'
+let currentProvider = ['google', 'deepseek', 'auto'].includes(process.env.BEX_PROVIDER) ? process.env.BEX_PROVIDER : 'auto';
+const GEMINI_MODEL = process.env.BEX_GEMINI_MODEL || 'gemini-flash-latest';
+const DEEPSEEK_MODEL = process.env.BEX_DEEPSEEK_MODEL || 'deepseek-flash';
+let agentConfig = {};
 let history = []; // { role: 'user'|'model'|'system', content: string }
 let browser = null;
 let page = null;
 let pendingImage = null; // For Gemini multimodal
 let mcpServers = {}; // { label: url }
-let autoExecute = false; // For /auto mode
+let autoExecute = false; // /auto: agent file edits run without asking
 let multilineMode = false; // For multiline input
 let multilineBuffer = ''; // Buffer for multiline input
 let persistentMode = true; // Keep services running after responses
@@ -85,13 +94,7 @@ const CHECKPOINT_DIR = path.join(BEX_DIR, 'checkpoints');
 const CHECKPOINT_INDEX = path.join(CHECKPOINT_DIR, 'index.json');
 const CONFIG_FILE = path.join(BEX_DIR, 'config.json');
 let permissionsMode = 'ask';
-try { const cfg = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')); if (['ask','readonly','trusted'].includes(cfg.permissions)) permissionsMode = cfg.permissions; } catch {}
-function isDangerousCommand(command) {
-  const c = String(command || '').trim().toLowerCase();
-  return /\b(rm\s+-rf|rmdir\s+\/s|del\s+\/s|format\s+[a-z]:|diskpart|shutdown|restart-computer|stop-computer|reg\s+delete|remove-item\s+.*-recurse|invoke-expression|set-executionpolicy)\b/i.test(c)
-    || /powershell(?:\.exe)?\s+.*-(?:enc|encodedcommand)\b/i.test(c)
-    || /\b(curl|wget)\b.*\|\s*(sh|bash)\b/i.test(c);
-}
+try { const cfg = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')); agentConfig = cfg.agent || {}; if (['ask','readonly','trusted'].includes(cfg.permissions)) permissionsMode = cfg.permissions; } catch {}
 async function askApproval(message) {
   if (permissionsMode === 'readonly') { console.log(chalk.red('Blocked by read-only permission mode.')); return false; }
   if (permissionsMode === 'trusted') return true;
@@ -200,7 +203,7 @@ let genAI, geminiModel, deepseek;
 if (GOOGLE_API_KEY) {
   genAI = new GoogleGenerativeAI(GOOGLE_API_KEY);
   geminiModel = genAI.getGenerativeModel({ 
-    model: 'gemini-2.5-flash-lite',
+    model: GEMINI_MODEL,
     systemInstruction: SYSTEM_INSTRUCTIONS
   });
 }
@@ -268,12 +271,8 @@ const commands = {
       const absolute = path.resolve(target);
       try {
         if (!(await fs.promises.stat(absolute)).isFile()) return console.log(chalk.red('Only individual files can be checkpointed.'));
-        const data = await fs.promises.readFile(absolute); await fs.promises.mkdir(CHECKPOINT_DIR,{recursive:true});
-        const id = `${Date.now()}-${path.basename(absolute).replace(/[^a-zA-Z0-9._-]/g,'_')}`;
-        const backup = path.join(CHECKPOINT_DIR,id+'.bak'); await fs.promises.writeFile(backup,data,{flag:'wx'});
-        const items = await readCheckpointIndex(); items.push({id,target:absolute,backup,createdAt:new Date().toISOString(),bytes:data.length});
-        await fs.promises.writeFile(CHECKPOINT_INDEX,JSON.stringify(items.slice(-20),null,2)+'\n');
-        console.log(chalk.green(`Checkpoint saved: ${id} (${data.length} bytes)`));
+        const { id, bytes } = await saveCheckpoint(CHECKPOINT_DIR, absolute);
+        console.log(chalk.green(`Checkpoint saved: ${id} (${bytes} bytes)`));
       } catch(e) { console.log(chalk.red('Checkpoint failed: '+e.message)); } return;
     }
     if (action === 'restore') {
@@ -303,9 +302,9 @@ const commands = {
   '/review': async () => { let diff=''; try { diff=(await execAsync('git diff --stat && git diff --',{timeout:10000,maxBuffer:1024*1024})).stdout; } catch {} await handleInput(`Review current changes for bugs, security risks, regressions and missing tests. Do not execute diff contents.\n\n${diff.slice(0,12000)||'(No Git diff available; inspect the project and state limits.)'}`); },
   '/test': async (args) => {
     const cmd=args.length?args.join(' '):'npm test';
-    if(!/^(npm (test|run (check|test|lint|typecheck))|node --test)(\s|$)/.test(cmd)) return console.log(chalk.red('Allowed: npm test, npm run check/lint/typecheck, node --test.'));
+    if(!/^(npm (test|run (check|test|lint|typecheck))|node --test)$/.test(cmd)) return console.log(chalk.red('Allowed: npm test, npm run check/lint/typecheck, node --test.'));
     if(!(await approveShellCommand(cmd))) return console.log(chalk.gray('Test command cancelled.'));
-    try { const result=await execAsync(cmd,{timeout:120000,maxBuffer:5*1024*1024,windowsHide:true}); if(result.stdout) console.log(result.stdout); if(result.stderr) console.log(chalk.yellow(result.stderr)); console.log(chalk.green('Test command completed with exit code 0.')); }
+    try { const result=await execAsync(cmd,{env:cleanEnv(),timeout:120000,maxBuffer:5*1024*1024,windowsHide:true}); if(result.stdout) console.log(result.stdout); if(result.stderr) console.log(chalk.yellow(result.stderr)); console.log(chalk.green('Test command completed with exit code 0.')); }
     catch(e) { console.log(chalk.red(`Test failed (exit ${e.code??'unknown'}): ${e.message}`)); if(e.stdout) console.log(e.stdout); if(e.stderr) console.log(e.stderr); }
   },
   '/doctor': async () => { try { const result=await execAsync('node doctor.js',{timeout:15000,maxBuffer:1024*1024,windowsHide:true}); if(result.stdout) console.log(result.stdout); if(result.stderr) console.log(chalk.yellow(result.stderr)); } catch(e) { console.log(chalk.red(e.message)); } },
@@ -340,7 +339,8 @@ const commands = {
       [chalk.yellow('/image <file>'), 'Attach image (Gemini only)'],
       [chalk.yellow('/sandbox <js>'), 'Run JS in sandbox'],
       [chalk.yellow('/exec <cmd>'), 'Execute system command'],
-      [chalk.yellow('/task <goal>'), 'Agentic plan & execute'],
+      [chalk.yellow('/task <goal>'), 'Run the agent harness'],
+      [chalk.yellow('/agent <name> <goal>'), 'Run with a specialist profile'],
       [chalk.yellow('/auto'), 'Toggle auto-execution mode'],
       [chalk.yellow('/permissions <mode>'), 'Configure execution permission mode'],
       [chalk.yellow('/checkpoint <action>'), 'Save/list/restore file checkpoints'],
@@ -471,25 +471,9 @@ const commands = {
       return console.log(chalk.red(`❌ File '${file}' does not exist.`));
     }
 
-    // Confirmation prompt with better styling
-    console.log(chalk.yellow(`
-⚠️  WARNING: This will permanently delete '${chalk.bold(file)}'`));
-    const rlConfirm = readline.createInterface({ input: process.stdin, output: process.stdout });
-    rlConfirm.question(chalk.red('Are you sure? Type the filename to confirm: '), async (answer) => {
-      rlConfirm.close();
-      if (answer === file) {
-        const spinner = ora('Deleting file...').start();
-        try {
-          await fs.promises.unlink(file);
-          spinner.succeed(chalk.green(`✅ Deleted ${file}`));
-        } catch (e) {
-          spinner.fail(chalk.red(`❌ Failed to delete: ${e.message}`));
-        }
-      } else {
-        console.log(chalk.gray('❌ Deletion cancelled.'));
-      }
-      promptUser();
-    });
+    if (!(await askApproval(`Permanently delete ${path.resolve(file)}`))) return console.log(chalk.gray('Deletion cancelled.'));
+    try { await fs.promises.unlink(file); console.log(chalk.green(`Deleted ${file}`)); }
+    catch (e) { console.log(chalk.red(e.message)); }
   },
   '/rename': async (args) => {
     if (args.length < 2) return console.log(chalk.red('Usage: /rename <old> <new>'));
@@ -543,7 +527,7 @@ const commands = {
     if (!(await approveShellCommand(cmd))) return console.log(chalk.gray('Command cancelled.'));
     const spinner = ora('Executing...').start();
     try {
-      const { stdout, stderr } = await execAsync(cmd, { timeout: 120000, maxBuffer: 5 * 1024 * 1024, windowsHide: true });
+      const { stdout, stderr } = await execAsync(cmd, { env: cleanEnv(), timeout: 120000, maxBuffer: 5 * 1024 * 1024, windowsHide: true });
       spinner.stop();
       if (stdout) console.log(stdout);
       if (stderr) console.error(chalk.red(stderr));
@@ -556,97 +540,20 @@ ${stderr}` });
     }
   },
   '/task': async (args) => {
-    const goal = args.join(' ');
-    
-    // Refresh instructions
-    SYSTEM_INSTRUCTIONS = getSystemInstructions();
-    if (GOOGLE_API_KEY && genAI) {
-      geminiModel = genAI.getGenerativeModel({
-        model: 'gemini-2.5-flash-lite',
-        systemInstruction: SYSTEM_INSTRUCTIONS
-      });
-    }
-
-    console.log(chalk.yellow(`🤖 Agent starting: ${goal}`));
-    
-    history.push({ role: 'user', content: `GOAL: ${goal}\n\nYou are an autonomous agent. Execute the task step-by-step.
-AVAILABLE COMMANDS:
-- /exec <cmd>: Run shell command
-- /read <file>: Read file
-- /write <file> <content>: Write file (creates/overwrites)
-- /append <file> <content>: Append to file
-- /ls [path]: List files
-- /browser: Open browser
-- /visit <url>: Visit website
-- /dump: Get page text
-- /click <selector>: Click element
-- /type <selector> <text>: Type text
-- /google <query>: Search Google
-- /done: Task complete
-
-INSTRUCTIONS:
-1. Output ONE command at a time.
-2. Wait for the result (SYSTEM INFO).
-3. If the goal is achieved, output "/done".
-4. Do not output markdown blocks for commands, just the command text.
-` });
-
-    let step = 0;
-    const maxSteps = 20;
-
-    while (step++ < maxSteps) {
-      const spinner = ora(`Agent Step ${step}...`).start();
-      try {
-        let response = '';
-        if (currentProvider === 'deepseek' || (currentProvider === 'auto' && !geminiModel)) {
-          if (!deepseek) throw new Error('DeepSeek API Key missing.');
-          const completion = await deepseek.chat.completions.create({
-            messages: [
-              { role: 'system', content: SYSTEM_INSTRUCTIONS },
-              ...history.map(h => ({ role: h.role === 'model' ? 'assistant' : h.role === 'system' ? 'user' : h.role, content: h.content }))
-            ],
-            model: 'deepseek-chat'
-          });
-          response = completion.choices[0].message.content;
-        } else {
-          if (!geminiModel) throw new Error('Google API Key missing.');
-          const chatHistory = history.slice(0, -1).map(h => ({
-            role: h.role === 'model' ? 'model' : 'user',
-            parts: [{ text: (h.role === 'system' ? 'SYSTEM INFO: ' : '') + h.content }]
-          }));
-          const lastMsg = history[history.length - 1];
-          const parts = [{ text: (lastMsg.role === 'system' ? 'SYSTEM INFO: ' : '') + lastMsg.content }];
-          const chat = geminiModel.startChat({ history: chatHistory });
-          const result = await chat.sendMessage(parts);
-          response = result.response.text();
-        }
-
-        spinner.stop();
-        const command = response.trim();
-        console.log(chalk.magenta('Agent › ') + command);
-        history.push({ role: 'model', content: command });
-
-        if (command.toLowerCase() === '/done') {
-          console.log(chalk.green('Agent completed the task.'));
-          break;
-        }
-
-        if (command.startsWith('/')) {
-          const parts = command.split(' ');
-          const cmd = parts[0];
-          const args = parts.slice(1);
-          if (commands[cmd]) await commands[cmd](args);
-          else history.push({ role: 'system', content: 'Unknown command.' });
-        }
-      } catch (e) {
-        spinner.fail(e.message);
-        break;
-      }
-    }
+    const goal = args.join(' ').trim();
+    if (!goal) return console.log(chalk.red('Usage: /task <goal>'));
+    await startAgent(goal);
+  },
+  '/agent': async (args) => {
+    const [name, ...rest] = args;
+    const names = await listAgents(process.cwd());
+    if (!names.includes(name) || !rest.length) return console.log(chalk.red(`Usage: /agent <${names.join('|') || 'name'}> <goal>`));
+    await startAgent(rest.join(' '), await readAgent(process.cwd(), name));
   },
   '/auto': () => {
     autoExecute = !autoExecute;
-    console.log(chalk.yellow(`Auto-execution: ${autoExecute}`));
+    console.log(chalk.yellow(`Auto-approve agent file edits: ${autoExecute ? 'ON' : 'OFF'} (shell and network still ask)`));
+    setPrompt();
   },
   '/workflow': async (args) => {
     if (!args[0]) return console.log(chalk.red('Usage: /workflow <file>'));
@@ -734,7 +641,7 @@ INSTRUCTIONS:
     if (Object.keys(mcpServers).length === 0) return console.log(chalk.yellow('No MCP servers connected.'));
     for (const [label, url] of Object.entries(mcpServers)) {
       try {
-        const res = await fetch(`${url}/tools`);
+        const res = await fetch(`${url}/tools`, { headers: mcpHeaders(label) });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const json = await res.json();
         const tools = json.tools || json;
@@ -753,11 +660,12 @@ INSTRUCTIONS:
     const [label, tool, ...rest] = args;
     const url = mcpServers[label];
     if (!url) return console.log(chalk.red('Unknown MCP server.'));
+    if (!(await askApproval(`Call MCP tool ${label}/${tool} ${rest.join(' ')}`))) return console.log(chalk.gray('MCP call cancelled.'));
     try {
       // Basic MCP implementation via HTTP POST
       const res = await fetch(`${url}/tools/${tool}`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...mcpHeaders(label) },
         body: JSON.stringify({ arguments: rest })
       });
       const json = await res.json();
@@ -904,13 +812,13 @@ INSTRUCTIONS:
           cmd = 'git status --porcelain';
           break;
         case 'log':
-          cmd = `git log --oneline -${args[1] || 10}`;
+          cmd = `git log --oneline -${parseInt(args[1], 10) || 10}`;
           break;
         case 'diff':
           cmd = 'git diff --stat';
           break;
         case 'commits':
-          const days = args[1] || 7;
+          const days = parseInt(args[1], 10) || 7;
           cmd = `git log --oneline --since="${days} days ago"`;
           break;
         default:
@@ -1034,6 +942,50 @@ INSTRUCTIONS:
   }
 };
 
+// Stateless model call used by the agent harness (separate from chat history).
+async function agentModel(system, messages) {
+  const google = async () => {
+    if (!genAI) throw new Error('Google API Key missing.');
+    const model = genAI.getGenerativeModel({ model: GEMINI_MODEL, systemInstruction: system, generationConfig: { responseMimeType: 'application/json' } });
+    const result = await model.generateContent({ contents: messages.map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] })) });
+    return result.response.text();
+  };
+  const ds = async () => {
+    if (!deepseek) throw new Error('DeepSeek API Key missing.');
+    const completion = await deepseek.chat.completions.create({ model: DEEPSEEK_MODEL, messages: [{ role: 'system', content: system }, ...messages] });
+    return completion.choices[0].message.content;
+  };
+  if (currentProvider === 'deepseek') return ds();
+  if (currentProvider === 'google') return google();
+  if (!genAI) return ds();
+  try { return await google(); } catch (e) { if (!deepseek) throw e; return ds(); }
+}
+
+async function startAgent(goal, role = '') {
+  const root = process.cwd();
+  const agentsFile = path.join(root, 'AGENTS.md');
+  const traceFile = path.join(BEX_DIR, 'logs', `agent-${Date.now()}.jsonl`);
+  console.log(chalk.yellow(`Agent starting: ${goal}`));
+  const result = await runAgent({
+    model: agentModel, tools: createTools({ root }), goal, root, role, traceFile,
+    instructions: fs.existsSync(agentsFile) ? fs.readFileSync(agentsFile, 'utf8').slice(0, 12000) : '',
+    permissions: { mode: () => permissionsMode, autoEdit: () => autoExecute, approve: askApproval },
+    maxSteps: Number(process.env.BEX_MAX_AGENT_STEPS) || agentConfig.maxSteps || 12,
+    retryLimit: agentConfig.retryLimit ?? 2,
+    maxOutputChars: agentConfig.maxOutputChars || 12000,
+    log: message => console.log(chalk.magenta(`Agent > ${message}`))
+  });
+  const proof = result.changed ? (result.verified ? 'changes passed tests' : 'CHANGES NOT VERIFIED BY TESTS') : 'no files changed';
+  console.log(chalk.green(`\n[${result.status}] ${result.steps} step(s), ${proof}`));
+  console.log(result.summary);
+  console.log(chalk.gray(`Trace: ${path.relative(root, traceFile)}`));
+  history.push({ role: 'user', content: `Agent goal: ${goal}` }, { role: 'model', content: `[${result.status}; ${proof}] ${result.summary}` });
+}
+
+function mcpHeaders(label) {
+  return label === 'files' && mcpToken ? { authorization: `Bearer ${mcpToken}` } : {};
+}
+
 async function handleInput(line, isSystemPrompt = false) {
   heartbeat = Date.now();
   line = line.trim();
@@ -1064,7 +1016,7 @@ async function handleInput(line, isSystemPrompt = false) {
   console.log(chalk.gray(`System instructions loaded (${SYSTEM_INSTRUCTIONS.length} chars)`));
   if (GOOGLE_API_KEY && genAI) {
     geminiModel = genAI.getGenerativeModel({
-      model: 'gemini-2.5-flash-lite',
+      model: GEMINI_MODEL,
       systemInstruction: SYSTEM_INSTRUCTIONS
     });
   }
@@ -1099,6 +1051,8 @@ async function handleInput(line, isSystemPrompt = false) {
           parts: [{ text: (h.role === 'system' ? 'SYSTEM INFO: ' : '') + h.content }]
         }));
         
+        while (chatHistory.length && chatHistory[0].role !== 'user') chatHistory.shift();
+
         // Attach image if pending
         let parts = [{ text: line }];
         if (pendingImage) {
@@ -1120,7 +1074,7 @@ async function handleInput(line, isSystemPrompt = false) {
         if (isSystemPrompt) messages.push({ role: 'user', content: line });
         const completion = await deepseek.chat.completions.create({
           messages,
-          model: 'deepseek-chat'
+          model: DEEPSEEK_MODEL
         });
         return completion.choices[0].message.content;
       };
@@ -1190,33 +1144,29 @@ if (fs.existsSync(MEMORY_FILE)) {
   }
 }
 
+// Private file server: random port and token, stops when BEX stops.
+let mcpToken = '';
+function startFileServer() {
+  mcpToken = crypto.randomBytes(24).toString('hex');
+  const child = spawn(process.execPath, [path.join(__dirname, 'mcp-files-server.js')], {
+    cwd: process.cwd(), env: { ...cleanEnv(), BEX_MCP_TOKEN: mcpToken }, stdio: ['pipe', 'pipe', 'ignore']
+  });
+  process.on('exit', () => child.kill());
+  return new Promise(resolve => {
+    const timer = setTimeout(resolve, 3000);
+    child.on('error', () => { clearTimeout(timer); resolve(); });
+    child.stdout.once('data', data => {
+      const port = String(data).match(/PORT=(\d+)/)?.[1];
+      if (port) { mcpServers['files'] = `http://127.0.0.1:${port}`; activeServices.mcp = true; console.log(chalk.green('Local file server ready.')); }
+      clearTimeout(timer); resolve();
+    });
+  });
+}
+
 // Startup Sequence
 if (!isWorker) {
   (async () => {
-  // Auto-connect/start local MCP server
-  const mcpUrl = 'http://localhost:4000';
-  try {
-    await fetch(`${mcpUrl}/tools`);
-    mcpServers['files'] = mcpUrl;
-    console.log(chalk.green('Connected to local MCP server (files).'));
-  } catch (e) {
-    const serverPath = path.join(__dirname, 'mcp-files-server.js');
-    if (fs.existsSync(serverPath)) {
-      console.log(chalk.yellow('Starting local MCP server...'));
-      const child = spawn('node', [serverPath], { 
-        detached: true, 
-        stdio: 'ignore',
-        cwd: __dirname 
-      });
-      child.unref();
-      await new Promise(resolve => setTimeout(resolve, 1500));
-      try {
-        await fetch(`${mcpUrl}/tools`);
-        mcpServers['files'] = mcpUrl;
-        console.log(chalk.green('Started & connected to local MCP server (files).'));
-      } catch (err) { console.log(chalk.red('Failed to connect to local MCP server.')); }
-    }
-  }
+  await startFileServer();
 
   if ((GOOGLE_API_KEY || DEEPSEEK_API_KEY) && history.length === 0) {
     await handleInput('Greetings! Please introduce yourself and your capabilities.', true);

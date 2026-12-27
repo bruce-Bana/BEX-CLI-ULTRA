@@ -1,85 +1,35 @@
 #!/usr/bin/env node
+// Local file tool server. Loopback only, bearer token required.
 import express from 'express';
-import fs from 'fs/promises';
-import path from 'path';
+import fs from 'node:fs/promises';
+import { safePath } from './src/safety.js';
 
+const token = process.env.BEX_MCP_TOKEN;
+if (!token) { console.error('BEX_MCP_TOKEN is required'); process.exit(1); }
+const root = process.cwd();
 const app = express();
-app.use(express.json());
-const PORT = 4000;
+app.use((req, res, next) => req.get('authorization') === `Bearer ${token}` ? next() : res.status(401).json({ error: 'Unauthorized' }));
+app.use(express.json({ limit: '2mb' }));
 
-const tools = [
-  {
-    name: 'readFile',
-    description: 'Reads the entire content of a file from the local system.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        filename: { type: 'string', description: 'The name of the file to read.' },
-      },
-      required: ['filename'],
-    },
-  },
-  {
-    name: 'writeFile',
-    description: 'Writes content to a file, creating it or overwriting existing content.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        filename: { type: 'string', description: 'The name of the file to write to.' },
-        content: { type: 'string', description: 'The content to write to the file.' },
-      },
-      required: ['filename', 'content'],
-    },
-  },
-  {
-    name: 'appendFile',
-    description: 'Appends content to the end of a file, creating it if it does not exist.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        filename: { type: 'string', description: 'The name of the file to append to.' },
-        content: { type: 'string', description: 'The content to append.' },
-      },
-      required: ['filename', 'content'],
-    },
-  },
-];
-
-app.get('/tools', (req, res) => {
-  res.json({ tools });
-});
+app.get('/tools', (req, res) => res.json({ tools: [
+  { name: 'readFile', description: 'Read a workspace file. args: filename' },
+  { name: 'writeFile', description: 'Write a workspace file. args: filename, content' },
+  { name: 'appendFile', description: 'Append to a workspace file. args: filename, content' },
+] }));
 
 app.post('/tools/:toolName', async (req, res) => {
   const { toolName } = req.params;
-  const { arguments: args } = req.body;
-
-  if (args && args[0] && (args[0].includes('..') || path.isAbsolute(args[0]))) {
-    return res.status(400).json({ error: 'Invalid file path. Only relative paths are allowed.' });
-  }
-
+  if (!['readFile', 'writeFile', 'appendFile'].includes(toolName)) return res.status(404).json({ error: 'Tool not found' });
   try {
-    let result;
-    switch (toolName) {
-      case 'readFile':
-        result = { output: await fs.readFile(args[0], 'utf8') };
-        break;
-      case 'writeFile':
-        await fs.writeFile(args[0], args.slice(1).join(' '));
-        result = { output: `Successfully wrote to ${args[0]}` };
-        break;
-      case 'appendFile':
-        await fs.appendFile(args[0], '\n' + args.slice(1).join(' '));
-        result = { output: `Successfully appended to ${args[0]}` };
-        break;
-      default:
-        return res.status(404).json({ error: 'Tool not found' });
-    }
-    res.json(result);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
+    const [name, ...rest] = req.body?.arguments || [];
+    const file = safePath(root, name, { write: toolName !== 'readFile' });
+    if (toolName === 'readFile') return res.json({ output: await fs.readFile(file, 'utf8') });
+    if (toolName === 'writeFile') await fs.writeFile(file, rest.join(' '));
+    else await fs.appendFile(file, '\n' + rest.join(' '));
+    res.json({ output: `${toolName} ok: ${name}` });
+  } catch (error) { res.status(400).json({ error: error.message }); }
 });
 
-app.listen(PORT, () => {
-  console.log(`MCP File Server listening on http://localhost:${PORT}`);
-});
+const server = app.listen(0, '127.0.0.1', () => console.log(`PORT=${server.address().port}`));
+process.stdin.on('end', () => process.exit(0)); // exit with the parent
+process.stdin.resume();

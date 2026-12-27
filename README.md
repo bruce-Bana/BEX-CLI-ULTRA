@@ -39,6 +39,12 @@ Use `/help` in the app for the complete command list. Core commands include `/ta
 
 Trusted mode bypasses confirmation and should only be used in a disposable, trusted environment. The denylist is not a complete sandbox.
 
+## Agent harness
+
+`/task <goal>` and `/agent <name> <goal>` run a bounded tool loop (`src/harness.js`). File tools stay inside the project and cannot read secrets or edit `.bex/`. Edits are checkpointed. Shell and network actions need approval unless in trusted mode; `/auto` approves file edits only. The result states whether changes passed tests. Traces are saved to `.bex/logs/`. Shell commands, once approved, are not sandboxed.
+
+Optional settings: `BEX_GEMINI_MODEL`, `BEX_DEEPSEEK_MODEL`, `BEX_MAX_AGENT_STEPS`.
+
 ## Diagnostics and tests
 
 ```bat
