@@ -84,3 +84,7 @@ Puppeteer is no longer installed by default. For `/browser`, run `npm install pu
 ## Desktop control (Opensky)
 
 `/desktop setup` installs [Opensky](https://github.com/saadkamal/opensky) (MIT, not an OpenAI product) at a pinned commit. Then `/desktop <request>`. Needs Node 22.13+, git and a graphical session. For AI requests set `OPENROUTER_API_KEY`, or `BEX_OPENSKY_PROVIDER=ollama` or `chatgpt`. On Windows, steps that need Opensky's terminal approval may be refused.
+
+## Autonomous use
+
+Type requests in plain language; no commands are needed. File edits run automatically and are checkpointed. Shell, network and desktop actions ask first. Start with `--trusted` to skip BEX's prompts, or `--readonly` to block changes.

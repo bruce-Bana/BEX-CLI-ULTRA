@@ -8,6 +8,7 @@ import os from 'os';
 import readline from 'readline';
 import { chalk, ora, Table, printHelp } from './src/ui.js';
 import * as desktop from './src/desktop.js';
+import { assistantTools, withContext, GUIDE } from './src/assistant.js';
 import { exec, spawn } from 'child_process';
 import util from 'util';
 import { GoogleGenerativeAI } from '@google/generative-ai';
@@ -78,7 +79,7 @@ let browser = null;
 let page = null;
 let pendingImage = null; // For Gemini multimodal
 let mcpServers = {}; // { label: url }
-let autoExecute = false; // /auto: agent file edits run without asking
+let autoExecute = true; // /auto: agent file edits run without asking
 let multilineMode = false; // For multiline input
 let multilineBuffer = ''; // Buffer for multiline input
 let persistentMode = true; // Keep services running after responses
@@ -88,8 +89,8 @@ const BEX_DIR = path.join(process.cwd(), '.bex');
 const CHECKPOINT_DIR = path.join(BEX_DIR, 'checkpoints');
 const CHECKPOINT_INDEX = path.join(CHECKPOINT_DIR, 'index.json');
 const CONFIG_FILE = path.join(BEX_DIR, 'config.json');
-let permissionsMode = 'ask';
-try { const cfg = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')); agentConfig = cfg.agent || {}; if (['ask','readonly'].includes(cfg.permissions)) permissionsMode = cfg.permissions; } catch {}
+let permissionsMode = process.argv.includes('--trusted') ? 'trusted' : process.argv.includes('--readonly') ? 'readonly' : 'ask';
+try { const cfg = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')); agentConfig = cfg.agent || {}; if (['ask','readonly'].includes(cfg.permissions)) { if (!process.argv.some(a => a === '--trusted' || a === '--readonly')) permissionsMode = cfg.permissions; } } catch {}
 let inputClosed = false;
 let cancelApproval = null;
 async function askApproval(message) {
@@ -218,7 +219,7 @@ if (DEEPSEEK_API_KEY) {
 if (!isWorker) {
   console.clear();
   console.log(`\n${chalk.cyan(chalk.bold('◆ BEX'))} ${chalk.gray('AI terminal assistant')}`);
-  console.log(chalk.gray(`  ${process.cwd()}\n  /help for commands\n`));
+  console.log(chalk.gray(`  ${process.cwd()}\n  Just tell me what you need. Type exit to leave.\n`));
   if (!GOOGLE_API_KEY && !DEEPSEEK_API_KEY) {
     console.log(chalk.red('WARNING: No API keys found. Checked:'));
     console.log(chalk.gray(`- ${path.join(process.cwd(), '.env')}`));
@@ -317,23 +318,8 @@ const commands = {
     const setup = request === 'setup';
     const ask = setup ? `Download Opensky into ${desktop.openskyDir()} and install its packages` : `Let Opensky control this desktop: "${request}". Screenshots may go to your AI provider`;
     if (!(await askApproval(ask))) return console.log(chalk.gray('Cancelled.'));
-    // Hand the terminal to Opensky so its own approval prompts work.
-    const keepAlive = () => {};
-    rl.pause();
-    if (process.stdin.isTTY) process.stdin.setRawMode(false);
-    process.on('SIGINT', keepAlive);
-    try {
-      if (setup) console.log(chalk.green(await desktop.setup()));
-      else {
-        const code = await desktop.runDesktop(request);
-        if (code) console.log(chalk.yellow(`Opensky stopped with exit code ${code}`));
-      }
-    } catch (e) { console.log(chalk.red(e.message)); }
-    finally {
-      process.off('SIGINT', keepAlive);
-      if (process.stdin.isTTY) process.stdin.setRawMode(true);
-      rl.resume();
-    }
+    try { console.log(chalk.green(await useDesktop(request))); }
+    catch (e) { console.log(chalk.red(e.message)); }
   },
   '/help': (args) => printHelp(args?.[0]),
   '/menu': () => printHelp(),
@@ -906,25 +892,44 @@ async function agentModel(system, messages) {
   try { return await google(); } catch (e) { if (!deepseek) throw e; return ds(); }
 }
 
+// Hand the terminal to Opensky so its own approval prompts work. Installs it on first use.
+async function useDesktop(request) {
+  const keepAlive = () => {};
+  rl.pause();
+  if (process.stdin.isTTY) process.stdin.setRawMode(false);
+  process.on('SIGINT', keepAlive);
+  try {
+    if (request === 'setup') return await desktop.setup();
+    if (!desktop.installed()) console.log(chalk.gray(await desktop.setup()));
+    const code = await desktop.runDesktop(request);
+    if (code) throw new Error(`Opensky stopped with exit code ${code}`);
+    return 'Opensky finished. Its result was shown to the user.';
+  } finally {
+    process.off('SIGINT', keepAlive);
+    if (process.stdin.isTTY) process.stdin.setRawMode(true);
+    rl.resume();
+  }
+}
+
 async function startAgent(goal, role = '') {
   const root = process.cwd();
   const agentsFile = path.join(root, 'AGENTS.md');
   const traceFile = path.join(BEX_DIR, 'logs', `agent-${Date.now()}.jsonl`);
-  console.log(chalk.yellow(`Agent starting: ${goal}`));
   const result = await runAgent({
-    model: agentModel, tools: createTools({ root }), goal, root, role, traceFile,
-    instructions: fs.existsSync(agentsFile) ? fs.readFileSync(agentsFile, 'utf8').slice(0, 12000) : '',
+    model: agentModel, tools: assistantTools({ root, desktop: useDesktop }), goal: withContext(goal, history), root, role, traceFile,
+    instructions: `${GUIDE}\n${fs.existsSync(agentsFile) ? fs.readFileSync(agentsFile, 'utf8').slice(0, 12000) : ''}`,
     permissions: { mode: () => permissionsMode, autoEdit: () => autoExecute, approve: askApproval },
     maxSteps: Number(process.env.BEX_MAX_AGENT_STEPS) || agentConfig.maxSteps || 12,
     retryLimit: agentConfig.retryLimit ?? 2,
     maxOutputChars: agentConfig.maxOutputChars || 12000,
-    log: message => console.log(chalk.magenta(`Agent > ${message}`))
+    log: message => console.log(chalk.gray(`  · ${message.replace(/^step \d+: /, '')}`))
   });
   const proof = result.changed ? (result.verified ? 'changes passed tests' : 'CHANGES NOT VERIFIED BY TESTS') : 'no files changed';
-  console.log(chalk.green(`\n[${result.status}] ${result.steps} step(s), ${proof}`));
-  console.log(result.summary);
-  console.log(chalk.gray(`Trace: ${path.relative(root, traceFile)}`));
-  history.push({ role: 'user', content: `Agent goal: ${goal}` }, { role: 'model', content: `[${result.status}; ${proof}] ${result.summary}` });
+  console.log(`\n${chalk.cyan('bex ›')} ${result.summary}`);
+  if (result.status !== 'done') console.log(chalk.yellow(`Stopped early (${result.status}).`));
+  if (result.changed && !result.verified) console.log(chalk.gray('Changes were not verified by tests. Say "undo" to revert the last file edit.'));
+  history.push({ role: 'user', content: goal }, { role: 'model', content: result.summary });
+  await fs.promises.writeFile(MEMORY_FILE, JSON.stringify(history.slice(-100), null, 2)).catch(() => {});
 }
 
 function mcpHeaders(label) {
@@ -955,6 +960,9 @@ async function handleInput(line, isSystemPrompt = false) {
   }
 
   if (!line) return;
+  if (!isSystemPrompt && /^(exit|quit|bye)$/i.test(line)) process.exit(0);
+  // Plain requests go to the agent, which picks the tools itself.
+  if (!isSystemPrompt && !line.startsWith('/')) return startAgent(line);
 
   // Refresh System Instructions & Model
   SYSTEM_INSTRUCTIONS = getSystemInstructions();
@@ -1114,7 +1122,6 @@ if (!isWorker) {
   await startFileServer();
 
   if ((GOOGLE_API_KEY || DEEPSEEK_API_KEY) && history.length === 0) {
-    await handleInput('Greetings! Please introduce yourself and your capabilities.', true);
   }
   setPrompt();
   promptUser();
