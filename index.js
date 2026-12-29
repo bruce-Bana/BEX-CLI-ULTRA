@@ -7,6 +7,7 @@ import dotenv from 'dotenv';
 import os from 'os';
 import readline from 'readline';
 import { chalk, ora, Table, printHelp } from './src/ui.js';
+import * as desktop from './src/desktop.js';
 import { exec, spawn } from 'child_process';
 import util from 'util';
 import { GoogleGenerativeAI } from '@google/generative-ai';
@@ -309,6 +310,31 @@ const commands = {
   '/doctor': async () => { try { const result=await execAsync(`"${process.execPath}" "${path.join(__dirname, 'doctor.js')}"`,{cwd:__dirname,timeout:15000,maxBuffer:1024*1024,windowsHide:true}); if(result.stdout) console.log(result.stdout); if(result.stderr) console.log(chalk.yellow(result.stderr)); } catch(e) { console.log(chalk.red(e.message)); } },
   '/hooks': () => { console.log(chalk.cyan('Local policy hooks')); console.log('- Before shell command: permission check and high-risk pattern denylist.'); console.log('- After command: bounded timeout/output and exit status reporting.'); console.log('- Configuration: .bex/config.json'); console.log(chalk.gray('These checks are not an OS-level sandbox.')); },
 
+  '/desktop': async (args) => {
+    const request = args.join(' ').trim();
+    if (!request) return console.log(chalk.red('Usage: /desktop <what to do>  |  /desktop setup'));
+    if (permissionsMode === 'readonly') return console.log(chalk.red('Desktop control is disabled in read-only mode.'));
+    const setup = request === 'setup';
+    const ask = setup ? `Download Opensky into ${desktop.openskyDir()} and install its packages` : `Let Opensky control this desktop: "${request}". Screenshots may go to your AI provider`;
+    if (!(await askApproval(ask))) return console.log(chalk.gray('Cancelled.'));
+    // Hand the terminal to Opensky so its own approval prompts work.
+    const keepAlive = () => {};
+    rl.pause();
+    if (process.stdin.isTTY) process.stdin.setRawMode(false);
+    process.on('SIGINT', keepAlive);
+    try {
+      if (setup) console.log(chalk.green(await desktop.setup()));
+      else {
+        const code = await desktop.runDesktop(request);
+        if (code) console.log(chalk.yellow(`Opensky stopped with exit code ${code}`));
+      }
+    } catch (e) { console.log(chalk.red(e.message)); }
+    finally {
+      process.off('SIGINT', keepAlive);
+      if (process.stdin.isTTY) process.stdin.setRawMode(true);
+      rl.resume();
+    }
+  },
   '/help': (args) => printHelp(args?.[0]),
   '/menu': () => printHelp(),
   '/quit': async () => {

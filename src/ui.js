@@ -40,6 +40,7 @@ const HELP = {
   Files: [['/ls /read /write', 'browse and edit'], ['/append /rename /delete', 'change files'], ['/grep /glob', 'search'], ['/git <cmd>', 'status, log, diff'], ['/project  /memory', 'project overview']],
   Run: [['/exec <cmd>', 'shell command'], ['/test [cmd]', 'run tests'], ['/workflow <file>', 'batch commands'], ['/sandbox <js>', 'evaluate JavaScript'], ['/doctor  /hooks', 'diagnostics']],
   Web: [['/url /google /download', 'fetch from the web'], ['/browser /visit', 'open browser (needs puppeteer)'], ['/click /type /dump', 'control the page'], ['/screenshot  /open', 'capture or open'], ['/mcp_list /mcp_add', 'MCP servers'], ['/mcp_tools /mcp_call', 'MCP tools']],
+  Desktop: [['/desktop setup', 'install Opensky'], ['/desktop <request>', 'control your screen']],
   Session: [['/status', 'current settings'], ['/help', 'this list'], ['/quit', 'exit']],
 };
 

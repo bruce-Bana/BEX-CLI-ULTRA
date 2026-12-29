@@ -80,3 +80,7 @@ This project remains an evolving personal tool, not a hardened autonomous operat
 ## Browser tools (optional)
 
 Puppeteer is no longer installed by default. For `/browser`, run `npm install puppeteer` (add `-g` for a global install).
+
+## Desktop control (Opensky)
+
+`/desktop setup` installs [Opensky](https://github.com/saadkamal/opensky) (MIT, not an OpenAI product) at a pinned commit. Then `/desktop <request>`. Needs Node 22.13+, git and a graphical session. For AI requests set `OPENROUTER_API_KEY`, or `BEX_OPENSKY_PROVIDER=ollama` or `chatgpt`. On Windows, steps that need Opensky's terminal approval may be refused.
