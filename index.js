@@ -236,8 +236,7 @@ if (!isWorker) {
 // Helper Functions
 function setPrompt() {
   if (isWorker) return;
-  const providerText = `[${currentProvider}${autoExecute ? ':AUTO' : ''}]`;
-  rl.setPrompt(chalk.gray(providerText) + chalk.cyan(' › '));
+  rl.setPrompt(chalk.cyan('› '));
 }
 
 function promptUser() {
