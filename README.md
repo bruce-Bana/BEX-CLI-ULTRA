@@ -76,3 +76,7 @@ The diagnostics command checks the Node version, project files, dependencies, an
 ## Current limitations
 
 This project remains an evolving personal tool, not a hardened autonomous operating system. Browser/MCP features depend on the configured environment and server protocol. Validate changes and keep backups before allowing any agent to write or delete important files.
+
+## Browser tools (optional)
+
+Puppeteer is no longer installed by default. For `/browser`, run `npm install puppeteer` (add `-g` for a global install).

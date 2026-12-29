@@ -6,19 +6,13 @@ import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import os from 'os';
 import readline from 'readline';
-import chalk from 'chalk';
-import ora from 'ora';
-import figlet from 'figlet';
-import gradient from 'gradient-string';
+import { chalk, ora, Table, printHelp } from './src/ui.js';
 import { exec, spawn } from 'child_process';
 import util from 'util';
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import OpenAI from 'openai';
-import puppeteer from 'puppeteer';
 import open from 'open';
 import mime from 'mime-types';
-import Table from 'cli-table3';
-import { highlight } from 'cardinal';
 import crypto from 'crypto';
 import { isDangerousCommand, cleanEnv } from './src/safety.js';
 import { saveCheckpoint } from './src/checkpoints.js';
@@ -94,12 +88,17 @@ const CHECKPOINT_DIR = path.join(BEX_DIR, 'checkpoints');
 const CHECKPOINT_INDEX = path.join(CHECKPOINT_DIR, 'index.json');
 const CONFIG_FILE = path.join(BEX_DIR, 'config.json');
 let permissionsMode = 'ask';
-try { const cfg = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')); agentConfig = cfg.agent || {}; if (['ask','readonly','trusted'].includes(cfg.permissions)) permissionsMode = cfg.permissions; } catch {}
+try { const cfg = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')); agentConfig = cfg.agent || {}; if (['ask','readonly'].includes(cfg.permissions)) permissionsMode = cfg.permissions; } catch {}
+let inputClosed = false;
+let cancelApproval = null;
 async function askApproval(message) {
   if (permissionsMode === 'readonly') { console.log(chalk.red('Blocked by read-only permission mode.')); return false; }
   if (permissionsMode === 'trusted') return true;
-  if (!rl) return false;
-  return new Promise(resolve => rl.question(chalk.yellow(`\n[Approval required] ${message}\nAllow? Type YES to continue: `), answer => resolve(answer.trim() === 'YES')));
+  if (!rl || inputClosed) return false;
+  return new Promise(resolve => {
+    cancelApproval = () => resolve(false);
+    rl.question(chalk.yellow(`\n[Approval required] ${message}\nAllow? Type YES to continue: `), answer => { cancelApproval = null; resolve(answer.trim() === 'YES'); });
+  });
 }
 async function approveShellCommand(command) {
   if (permissionsMode === 'readonly') { console.log(chalk.red('Shell commands are disabled in read-only mode.')); return false; }
@@ -217,8 +216,8 @@ if (DEEPSEEK_API_KEY) {
 
 if (!isWorker) {
   console.clear();
-  console.log(gradient.rainbow(figlet.textSync('BEX CLI ULTRA', { font: 'ANSI Shadow' })));
-  console.log(chalk.green('Gemini‑Complete AI Terminal'));
+  console.log(`\n${chalk.cyan(chalk.bold('◆ BEX'))} ${chalk.gray('AI terminal assistant')}`);
+  console.log(chalk.gray(`  ${process.cwd()}\n  /help for commands\n`));
   if (!GOOGLE_API_KEY && !DEEPSEEK_API_KEY) {
     console.log(chalk.red('WARNING: No API keys found. Checked:'));
     console.log(chalk.gray(`- ${path.join(process.cwd(), '.env')}`));
@@ -236,7 +235,7 @@ if (!isWorker) {
 function setPrompt() {
   if (isWorker) return;
   const providerText = `[${currentProvider}${autoExecute ? ':AUTO' : ''}]`;
-  rl.setPrompt(gradient.rainbow(providerText) + chalk.cyan(' › '));
+  rl.setPrompt(chalk.gray(providerText) + chalk.cyan(' › '));
 }
 
 function promptUser() {
@@ -307,91 +306,11 @@ const commands = {
     try { const result=await execAsync(cmd,{env:cleanEnv(),timeout:120000,maxBuffer:5*1024*1024,windowsHide:true}); if(result.stdout) console.log(result.stdout); if(result.stderr) console.log(chalk.yellow(result.stderr)); console.log(chalk.green('Test command completed with exit code 0.')); }
     catch(e) { console.log(chalk.red(`Test failed (exit ${e.code??'unknown'}): ${e.message}`)); if(e.stdout) console.log(e.stdout); if(e.stderr) console.log(e.stderr); }
   },
-  '/doctor': async () => { try { const result=await execAsync('node doctor.js',{timeout:15000,maxBuffer:1024*1024,windowsHide:true}); if(result.stdout) console.log(result.stdout); if(result.stderr) console.log(chalk.yellow(result.stderr)); } catch(e) { console.log(chalk.red(e.message)); } },
+  '/doctor': async () => { try { const result=await execAsync(`"${process.execPath}" "${path.join(__dirname, 'doctor.js')}"`,{cwd:__dirname,timeout:15000,maxBuffer:1024*1024,windowsHide:true}); if(result.stdout) console.log(result.stdout); if(result.stderr) console.log(chalk.yellow(result.stderr)); } catch(e) { console.log(chalk.red(e.message)); } },
   '/hooks': () => { console.log(chalk.cyan('Local policy hooks')); console.log('- Before shell command: permission check and high-risk pattern denylist.'); console.log('- After command: bounded timeout/output and exit status reporting.'); console.log('- Configuration: .bex/config.json'); console.log(chalk.gray('These checks are not an OS-level sandbox.')); },
 
-  '/help': () => {
-    console.log(gradient.rainbow('\n╔══════════════════════════════════════════════════════════════╗'));
-    console.log(gradient.rainbow('║                        BEX CLI HELP                        ║'));
-    console.log(gradient.rainbow('╚══════════════════════════════════════════════════════════════╝\n'));
-
-    const table = new Table({
-      head: [chalk.cyan('Command'), chalk.cyan('Description')],
-      colWidths: [20, 50],
-      style: { head: ['cyan'], border: ['blue'] }
-    });
-
-    table.push(
-      [chalk.yellow('/provider [name]'), 'Switch AI (google, deepseek, auto)'],
-      [chalk.yellow('/status'), 'Show current status and services'],
-      [chalk.yellow('/persistent'), 'Toggle persistent mode'],
-      [chalk.yellow('/quit'), 'Exit the application'],
-      [chalk.yellow('/clear'), 'Clear conversation context'],
-      [chalk.yellow('/ls [path]'), 'List files in directory'],
-      [chalk.yellow('/read <file>'), 'Read file to context'],
-      [chalk.yellow('/write <f> <txt>'), 'Write to file (overwrite)'],
-      [chalk.yellow('/append <f> <txt>'), 'Append content to file'],
-      [chalk.yellow('/delete <file>'), 'Delete file'],
-      [chalk.yellow('/rename <o> <n>'), 'Rename file'],
-      [chalk.yellow('/save [file]'), 'Save chat history'],
-      [chalk.yellow('/google <query>'), 'Search Google'],
-      [chalk.yellow('/download <url>'), 'Download file'],
-      [chalk.yellow('/image <file>'), 'Attach image (Gemini only)'],
-      [chalk.yellow('/sandbox <js>'), 'Run JS in sandbox'],
-      [chalk.yellow('/exec <cmd>'), 'Execute system command'],
-      [chalk.yellow('/task <goal>'), 'Run the agent harness'],
-      [chalk.yellow('/agent <name> <goal>'), 'Run with a specialist profile'],
-      [chalk.yellow('/auto'), 'Toggle auto-execution mode'],
-      [chalk.yellow('/permissions <mode>'), 'Configure execution permission mode'],
-      [chalk.yellow('/checkpoint <action>'), 'Save/list/restore file checkpoints'],
-      [chalk.yellow('/agents'), 'List specialist agent profiles'],
-      [chalk.yellow('/skills [name]'), 'List or read reusable skills'],
-      [chalk.yellow('/plan <goal>'), 'Create a plan without execution'],
-      [chalk.yellow('/review'), 'Review current Git diff'],
-      [chalk.yellow('/test [command]'), 'Run approved test commands'],
-      [chalk.yellow('/doctor'), 'Run setup diagnostics'],
-      [chalk.yellow('/hooks'), 'Show local policy hooks'],
-      [chalk.yellow('/workflow <file>'), 'Run batch commands'],
-      [chalk.yellow('/browser'), 'Launch browser automation'],
-      [chalk.yellow('/url <url>'), 'Fetch website text'],
-      [chalk.yellow('/open <url>'), 'Open in system browser'],
-      [chalk.yellow('/visit <url>'), 'Navigate browser to URL'],
-      [chalk.yellow('/click <sel>'), 'Click element (CSS selector)'],
-      [chalk.yellow('/type <sel> <txt>'), 'Type text into input'],
-      [chalk.yellow('/dump'), 'Dump page content to context'],
-      [chalk.yellow('/screenshot'), 'Save browser screenshot'],
-      [chalk.yellow('/mcp_list'), 'List MCP servers'],
-      [chalk.yellow('/mcp_add <n> <u>'), 'Add MCP server'],
-      [chalk.yellow('/mcp_tools'), 'List available MCP tools'],
-      [chalk.yellow('/mcp_call <n> <t>'), 'Call MCP tool'],
-      [chalk.yellow('/multiline'), 'Toggle multiline input mode'],
-      [chalk.yellow('/grep <pattern> [file]'), 'Search for text patterns'],
-      [chalk.yellow('/glob <pattern>'), 'Find files using glob patterns'],
-      [chalk.yellow('/git <cmd>'), 'Git repository operations'],
-      [chalk.yellow('/project'), 'Analyze project structure'],
-      [chalk.yellow('/memory'), 'Discover memory/documentation files']
-    );
-
-    console.log(table.toString());
-    console.log(chalk.gray('\n💡 Tip: Use /menu for categorized command overview'));
-    console.log(gradient.rainbow('\n════════════════════════════════════════════════════════════════\n'));
-  },
-  '/menu': () => {
-    console.log(gradient.rainbow('\n=== BEX CLI MENU ===\n'));
-    const table = new Table({
-      head: [chalk.cyan('Category'), chalk.cyan('Commands')],
-      style: { head: ['cyan'], border: ['blue'] }
-    });
-    table.push(
-      [chalk.green('General'), '/help, /menu, /quit, /clear, /save, /provider, /auto, /status, /persistent'],
-      [chalk.yellow('File System'), '/ls, /read, /write, /append, /delete, /rename, /download'],
-      [chalk.magenta('System & Agent'), '/exec, /task, /workflow, /image, /sandbox'],
-      [chalk.blue('Web Browsing'), '/browser, /visit, /url, /google, /click, /type, /dump, /screenshot'],
-      [chalk.red('MCP'), '/mcp_list, /mcp_add, /mcp_tools, /mcp_call']
-    );
-    console.log(table.toString());
-    console.log(gradient.rainbow('\n=== END MENU ===\n'));
-  },
+  '/help': (args) => printHelp(args?.[0]),
+  '/menu': () => printHelp(),
   '/quit': async () => {
     console.log(chalk.yellow('Shutting down services...'));
     if (browser) {
@@ -572,6 +491,7 @@ ${stderr}` });
     if (browser) return console.log(chalk.yellow('Browser already open.'));
     const spinner = ora('Launching Puppeteer...').start();
     try {
+      const { default: puppeteer } = await import('puppeteer').catch(() => { throw new Error('Browser tools are optional. Install with: npm install puppeteer (add -g for a global BEX)'); });
       browser = await puppeteer.launch({ headless: false });
       page = await browser.newPage();
       spinner.succeed('Browser ready.');
@@ -683,14 +603,13 @@ ${stderr}` });
     setPrompt();
   },
   '/status': () => {
-    console.log(gradient.rainbow('\n=== BEX STATUS ===\n'));
+    console.log(chalk.bold('\nStatus'));
     console.log(chalk.cyan(`Persistent Mode: ${persistentMode ? 'ON' : 'OFF'}`));
     console.log(chalk.cyan(`Browser: ${activeServices.browser ? 'Running' : 'Not running'}`));
     console.log(chalk.cyan(`MCP Server: ${activeServices.mcp ? 'Connected' : 'Not connected'}`));
     console.log(chalk.cyan(`Multiline Mode: ${multilineMode ? 'ON' : 'OFF'}`));
     console.log(chalk.cyan(`Auto-execute: ${autoExecute ? 'ON' : 'OFF'}`));
     console.log(chalk.cyan(`Current Provider: ${currentProvider}`));
-    console.log(gradient.rainbow('\n=== END STATUS ===\n'));
   },
   '/persistent': () => {
     persistentMode = !persistentMode;
@@ -1013,7 +932,7 @@ async function handleInput(line, isSystemPrompt = false) {
 
   // Refresh System Instructions & Model
   SYSTEM_INSTRUCTIONS = getSystemInstructions();
-  console.log(chalk.gray(`System instructions loaded (${SYSTEM_INSTRUCTIONS.length} chars)`));
+  
   if (GOOGLE_API_KEY && genAI) {
     geminiModel = genAI.getGenerativeModel({
       model: GEMINI_MODEL,
@@ -1098,7 +1017,7 @@ async function handleInput(line, isSystemPrompt = false) {
         if (part.startsWith('```')) {
           const match = part.match(/```(\w*)\n?([\s\S]*?)```/);
           if (match) {
-            try { return '\n' + highlight(match[2]) + '\n'; }
+            try { return '\n' + match[2] + '\n'; }
             catch (e) { return '\n' + chalk.gray(match[2]) + '\n'; }
           }
           return part;
@@ -1107,7 +1026,7 @@ async function handleInput(line, isSystemPrompt = false) {
                    .replace(/`([^`]+)`/g, (_, text) => chalk.yellow(text));
       }).join('');
 
-      console.log(gradient.rainbow('AI › ') + formattedResponse);
+      console.log(chalk.cyan('bex › ') + formattedResponse);
       history.push({ role: 'model', content: response });
       fs.writeFileSync(MEMORY_FILE, JSON.stringify(history, null, 2));
 
@@ -1176,12 +1095,19 @@ if (!isWorker) {
   process.stdin.resume();
   })();
 
-  rl.on('line', async line => {
-    try {
-      await handleInput(line);
-    } catch (e) {
-      console.log(chalk.red(`Unexpected error: ${e.message}`));
-    }
-    promptUser();
+  // One command at a time: overlapping lines used to corrupt history and prompts.
+  let queue = Promise.resolve();
+  rl.on('line', line => {
+    queue = queue.then(async () => {
+      try { await handleInput(line); }
+      catch (e) { console.log(chalk.red(`Unexpected error: ${e.message}`)); }
+      if (!inputClosed) promptUser();
+    });
+  });
+  rl.on('SIGINT', () => process.exit(130));
+  rl.on('close', () => {
+    inputClosed = true;
+    cancelApproval?.();
+    queue.then(() => process.exit(0));
   });
 }

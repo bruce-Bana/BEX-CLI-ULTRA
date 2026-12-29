@@ -1,7 +1,7 @@
 {
   "name": "bex-cli-ultra",
-  "version": "1.3.0",
-  "description": "BEX CLI ULTRA — agentic terminal assistant with approvals, checkpoints and specialist workflows",
+  "version": "1.4.0",
+  "description": "BEX CLI ULTRA \u2014 agentic terminal assistant with approvals, checkpoints and specialist workflows",
   "main": "index.js",
   "type": "module",
   "bin": {
@@ -9,24 +9,17 @@
   },
   "scripts": {
     "start": "node index.js",
-    "check": "node --check index.js && node --check doctor.js && node --check mcp-files-server.js && node --check src/harness.js && node --check src/tools.js",
+    "check": "node --check index.js && node --check doctor.js && node --check mcp-files-server.js && node --check src/harness.js && node --check src/tools.js && node --check src/ui.js",
     "doctor": "node doctor.js",
     "test": "node --test"
   },
   "dependencies": {
     "@google/generative-ai": "^0.2.0",
-    "cardinal": "^2.1.1",
-    "chalk": "^5.3.0",
-    "cli-table3": "^0.6.4",
     "dotenv": "^16.4.1",
     "express": "^5.2.1",
-    "figlet": "^1.7.0",
-    "gradient-string": "^3.0.0",
     "mime-types": "^2.1.35",
     "open": "^10.0.3",
-    "openai": "^4.28.0",
-    "ora": "^8.0.1",
-    "puppeteer": "^22.0.0"
+    "openai": "^4.28.0"
   },
   "engines": {
     "node": ">=20"
@@ -38,5 +31,13 @@
     "gemini",
     "deepseek",
     "developer-tools"
-  ]
+  ],
+  "peerDependencies": {
+    "puppeteer": ">=24"
+  },
+  "peerDependenciesMeta": {
+    "puppeteer": {
+      "optional": true
+    }
+  }
 }
