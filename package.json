@@ -1,6 +1,6 @@
 {
   "name": "bex-cli-ultra",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "description": "BEX CLI ULTRA \u2014 agentic terminal assistant with approvals, checkpoints and specialist workflows",
   "main": "index.js",
   "type": "module",
@@ -9,7 +9,7 @@
   },
   "scripts": {
     "start": "node index.js",
-    "check": "node --check index.js && node --check doctor.js && node --check mcp-files-server.js && node --check src/harness.js && node --check src/tools.js && node --check src/ui.js && node --check src/desktop.js && node --check src/assistant.js",
+    "check": "node --check index.js && node --check doctor.js && node --check mcp-files-server.js && node --check src/harness.js && node --check src/tools.js && node --check src/ui.js && node --check src/desktop.js && node --check src/assistant.js && node --check src/toolkit.js",
     "doctor": "node doctor.js",
     "test": "node --test"
   },

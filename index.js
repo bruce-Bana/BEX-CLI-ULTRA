@@ -9,6 +9,7 @@ import readline from 'readline';
 import { chalk, ora, Table, printHelp } from './src/ui.js';
 import * as desktop from './src/desktop.js';
 import { assistantTools, withContext, GUIDE } from './src/assistant.js';
+import { toolkit } from './src/toolkit.js';
 import { exec, spawn } from 'child_process';
 import util from 'util';
 import { GoogleGenerativeAI } from '@google/generative-ai';
@@ -909,13 +910,32 @@ async function useDesktop(request) {
   }
 }
 
+function specialisedTools(root) {
+  return toolkit({
+    root, mcpServers: () => mcpServers, mcpHeaders, openItem: open,
+    getPage: async () => {
+      if (!browser) await commands['/browser']();
+      if (!browser) throw new Error('Browser unavailable. It needs: npm install puppeteer');
+      return page;
+    },
+    attachImage: async (file) => {
+      if (!genAI || currentProvider === 'deepseek') throw new Error('Reading images needs Gemini (GOOGLE_API_KEY)');
+      pendingImage = { inlineData: { data: (await fs.promises.readFile(file)).toString('base64'), mimeType: mime.lookup(file) || 'image/png' } };
+      return 'Image attached. It is visible to you from the next step.';
+    },
+  });
+}
+
 async function startAgent(goal, role = '', readOnly = false) {
   const root = process.cwd();
   const agentsFile = path.join(root, 'AGENTS.md');
   const traceFile = path.join(BEX_DIR, 'logs', `agent-${Date.now()}.jsonl`);
   const result = await runAgent({
-    model: agentModel, tools: assistantTools({ root, desktop: useDesktop }), goal: withContext(goal, history), root, role, traceFile,
-    instructions: `${GUIDE}\n${SYSTEM_INSTRUCTIONS || ''}\n${fs.existsSync(agentsFile) ? fs.readFileSync(agentsFile, 'utf8').slice(0, 12000) : ''}`,
+    model: agentModel, tools: { ...assistantTools({ root, desktop: useDesktop }), ...specialisedTools(root) }, goal: withContext(goal, history), root, role, traceFile,
+    instructions: `${GUIDE}
+Prefer the most specific tool over run_command. Delegate reviews, planning and test work to the matching specialist agent.
+${fs.existsSync('BEX-MEMORY.md') ? 'Remembered facts:\n' + fs.readFileSync('BEX-MEMORY.md', 'utf8').slice(-4000) : ''}
+${SYSTEM_INSTRUCTIONS || ''}\n${fs.existsSync(agentsFile) ? fs.readFileSync(agentsFile, 'utf8').slice(0, 12000) : ''}`,
     permissions: { mode: () => (readOnly ? 'readonly' : permissionsMode), autoEdit: () => autoExecute, approve: askApproval },
     maxSteps: Number(process.env.BEX_MAX_AGENT_STEPS) || agentConfig.maxSteps || 12,
     retryLimit: agentConfig.retryLimit ?? 2,
