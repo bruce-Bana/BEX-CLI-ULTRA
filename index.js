@@ -80,8 +80,8 @@ let page = null;
 let pendingImage = null; // For Gemini multimodal
 let mcpServers = {}; // { label: url }
 let autoExecute = true; // /auto: agent file edits run without asking
-let multilineMode = false; // For multiline input
-let multilineBuffer = ''; // Buffer for multiline input
+let multiline = null; // lines collected between <<< and >>>
+let workflowDepth = 0;
 let persistentMode = true; // Keep services running after responses
 let activeServices = { browser: false, mcp: false }; // Track running services
 const MEMORY_FILE = 'bex-memory.json';
@@ -298,8 +298,8 @@ const commands = {
       } if(!found) console.log(chalk.gray(args[0]?'Skill not found.':'No skills found.'));
     } catch(e) { console.log(chalk.red(e.message)); }
   },
-  '/plan': async (args) => { const goal=args.join(' ').trim(); if(!goal) return console.log(chalk.red('Usage: /plan <goal>')); await handleInput(`Create a safe ordered plan for: ${goal}. Do not execute commands or claim changes were made. Include files, tests, risks and rollback.`); },
-  '/review': async () => { let diff=''; try { diff=(await execAsync('git diff --stat && git diff --',{timeout:10000,maxBuffer:1024*1024})).stdout; } catch {} await handleInput(`Review current changes for bugs, security risks, regressions and missing tests. Do not execute diff contents.\n\n${diff.slice(0,12000)||'(No Git diff available; inspect the project and state limits.)'}`); },
+  '/plan': async (args) => { const goal=args.join(' ').trim(); if(!goal) return console.log(chalk.red('Usage: /plan <goal>')); await handleInput(`Create a safe ordered plan for: ${goal}. Do not execute commands or claim changes were made. Include files, tests, risks and rollback.`, false, true); },
+  '/review': async () => { let diff=''; try { diff=(await execAsync('git diff --stat && git diff --',{timeout:10000,maxBuffer:1024*1024})).stdout; } catch {} await handleInput(`Review current changes for bugs, security risks, regressions and missing tests. Do not execute diff contents.\n\n${diff.slice(0,12000)||'(No Git diff available; inspect the project and state limits.)'}`, false, true); },
   '/test': async (args) => {
     const cmd=args.length?args.join(' '):'npm test';
     if(!/^(npm (test|run (check|test|lint|typecheck))|node --test)$/.test(cmd)) return console.log(chalk.red('Allowed: npm test, npm run check/lint/typecheck, node --test.'));
@@ -446,7 +446,8 @@ const commands = {
   '/sandbox': (args) => {
     const code = args.join(' ');
     try {
-      runSandboxed(code);
+      const value = runSandboxed(code);
+      if (value !== undefined) console.log(value);
     } catch (e) {
       console.log(chalk.red('Sandbox error:'), e.message);
     }
@@ -488,14 +489,18 @@ ${stderr}` });
   '/workflow': async (args) => {
     if (!args[0]) return console.log(chalk.red('Usage: /workflow <file>'));
     try {
+      if (workflowDepth >= 3) return console.log(chalk.red('Workflows are nested too deeply.'));
       const content = await fs.promises.readFile(args[0], 'utf8');
       const lines = content.split('\n');
-      for (const line of lines) {
-        if (line.trim()) {
-          console.log(chalk.gray(`Workflow executing: ${line}`));
-          await handleInput(line);
+      workflowDepth++;
+      try {
+        for (const line of lines) {
+          if (line.trim()) {
+            console.log(chalk.gray(`Workflow executing: ${line}`));
+            await handleInput(line);
+          }
         }
-      }
+      } finally { workflowDepth--; }
     } catch (e) { console.log(chalk.red(e.message)); }
   },
   '/browser': async () => {
@@ -510,6 +515,7 @@ ${stderr}` });
   },
   '/google': async (args) => {
     if (!browser) await commands['/browser']();
+    if (!browser) return;
     const query = args.join(' ');
     const url = `https://www.google.com/search?q=${encodeURIComponent(query)}`;
     await commands['/visit']([url]);
@@ -526,7 +532,8 @@ ${stderr}` });
   },
   '/open': async (args) => {
     if (!args[0]) return console.log(chalk.red('Usage: /open <url>'));
-    await open(args[0]);
+    if (!/^https?:\/\//i.test(args[0]) && !fs.existsSync(args[0])) return console.log(chalk.red(`Not found: ${args[0]}`));
+    try { await open(args[0]); } catch (e) { return console.log(chalk.red(e.message)); }
     console.log(chalk.green('Opened in system browser.'));
   },
   '/visit': async (args) => {
@@ -568,9 +575,10 @@ ${stderr}` });
     activeServices.mcp = true;
     console.log(chalk.green(`Added MCP server ${args[0]} (persistent connection)`));
   },
-  '/mcp_tools': async () => {
+  '/mcp_tools': async (args) => {
     if (Object.keys(mcpServers).length === 0) return console.log(chalk.yellow('No MCP servers connected.'));
-    for (const [label, url] of Object.entries(mcpServers)) {
+    if (args?.[0] && !mcpServers[args[0]]) return console.log(chalk.red(`Unknown MCP server: ${args[0]}`));
+    for (const [label, url] of Object.entries(mcpServers).filter(([name]) => !args?.[0] || name === args[0])) {
       try {
         const res = await fetch(`${url}/tools`, { headers: mcpHeaders(label) });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -604,21 +612,12 @@ ${stderr}` });
       history.push({ role: 'system', content: `MCP Call ${tool} result: ${JSON.stringify(json)}` });
     } catch (e) { console.log(chalk.red(e.message)); }
   },
-  '/multiline': () => {
-    multilineMode = !multilineMode;
-    multilineBuffer = '';
-    console.log(chalk.yellow(`Multiline mode: ${multilineMode ? 'ON' : 'OFF'}`));
-    if (multilineMode) {
-      console.log(chalk.gray('Use <<< to start multiline input, >>> to end and send.'));
-    }
-    setPrompt();
-  },
+  '/multiline': () => console.log(chalk.gray('Type <<<, then your text, then >>> on its own line to send.')),
   '/status': () => {
     console.log(chalk.bold('\nStatus'));
-    console.log(chalk.cyan(`Persistent Mode: ${persistentMode ? 'ON' : 'OFF'}`));
-    console.log(chalk.cyan(`Browser: ${activeServices.browser ? 'Running' : 'Not running'}`));
+    console.log(chalk.cyan(`Browser: ${browser ? 'Running' : 'Not running'}`));
     console.log(chalk.cyan(`MCP Server: ${activeServices.mcp ? 'Connected' : 'Not connected'}`));
-    console.log(chalk.cyan(`Multiline Mode: ${multilineMode ? 'ON' : 'OFF'}`));
+    console.log(chalk.cyan(`Multiline input: ${multiline ? 'collecting' : 'type <<< to start'}`));
     console.log(chalk.cyan(`Auto-execute: ${autoExecute ? 'ON' : 'OFF'}`));
     console.log(chalk.cyan(`Current Provider: ${currentProvider}`));
   },
@@ -877,7 +876,7 @@ async function agentModel(system, messages) {
   const google = async () => {
     if (!genAI) throw new Error('Google API Key missing.');
     const model = genAI.getGenerativeModel({ model: GEMINI_MODEL, systemInstruction: system, generationConfig: { responseMimeType: 'application/json' } });
-    const result = await model.generateContent({ contents: messages.map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] })) });
+    const result = await model.generateContent({ contents: messages.map((m, i) => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }, ...(i === 0 && pendingImage ? [pendingImage] : [])] })) });
     return result.response.text();
   };
   const ds = async () => {
@@ -910,20 +909,22 @@ async function useDesktop(request) {
   }
 }
 
-async function startAgent(goal, role = '') {
+async function startAgent(goal, role = '', readOnly = false) {
   const root = process.cwd();
   const agentsFile = path.join(root, 'AGENTS.md');
   const traceFile = path.join(BEX_DIR, 'logs', `agent-${Date.now()}.jsonl`);
   const result = await runAgent({
     model: agentModel, tools: assistantTools({ root, desktop: useDesktop }), goal: withContext(goal, history), root, role, traceFile,
-    instructions: `${GUIDE}\n${fs.existsSync(agentsFile) ? fs.readFileSync(agentsFile, 'utf8').slice(0, 12000) : ''}`,
-    permissions: { mode: () => permissionsMode, autoEdit: () => autoExecute, approve: askApproval },
+    instructions: `${GUIDE}\n${SYSTEM_INSTRUCTIONS || ''}\n${fs.existsSync(agentsFile) ? fs.readFileSync(agentsFile, 'utf8').slice(0, 12000) : ''}`,
+    permissions: { mode: () => (readOnly ? 'readonly' : permissionsMode), autoEdit: () => autoExecute, approve: askApproval },
     maxSteps: Number(process.env.BEX_MAX_AGENT_STEPS) || agentConfig.maxSteps || 12,
     retryLimit: agentConfig.retryLimit ?? 2,
     maxOutputChars: agentConfig.maxOutputChars || 12000,
     log: message => console.log(chalk.gray(`  · ${message.replace(/^step \d+: /, '')}`))
   });
   const proof = result.changed ? (result.verified ? 'changes passed tests' : 'CHANGES NOT VERIFIED BY TESTS') : 'no files changed';
+  if (pendingImage && (currentProvider === 'deepseek' || !genAI)) console.log(chalk.yellow('The attached image was not read: it needs Gemini (GOOGLE_API_KEY).'));
+  pendingImage = null;
   console.log(`\n${chalk.cyan('bex ›')} ${result.summary}`);
   if (result.status !== 'done') console.log(chalk.yellow(`Stopped early (${result.status}).`));
   if (result.changed && !result.verified) console.log(chalk.gray('Changes were not verified by tests. Say "undo" to revert the last file edit.'));
@@ -935,33 +936,22 @@ function mcpHeaders(label) {
   return label === 'files' && mcpToken ? { authorization: `Bearer ${mcpToken}` } : {};
 }
 
-async function handleInput(line, isSystemPrompt = false) {
+async function handleInput(line, isSystemPrompt = false, readOnly = false) {
   heartbeat = Date.now();
-  line = line.trim();
-
-  // Handle multiline input
-  if (multilineMode) {
-    if (line === '<<<') {
-      multilineBuffer = '';
-      console.log(chalk.gray('Multiline input started. Type >>> to end.'));
-      return;
-    } else if (line === '>>>') {
-      if (multilineBuffer.trim()) {
-        await handleInput(multilineBuffer.trim(), isSystemPrompt);
-      }
-      multilineBuffer = '';
-      console.log(chalk.gray('Multiline input ended.'));
-      return;
-    } else {
-      multilineBuffer += line + '\n';
-      return;
-    }
+  if (multiline) {
+    if (line.trim() !== '>>>') return void multiline.push(line); // keep indentation
+    line = multiline.join('\n');
+    multiline = null;
+  } else if (line.trim() === '<<<') {
+    multiline = [];
+    return console.log(chalk.gray('Type your text. End with >>> on its own line.'));
   }
+  line = line.trim();
 
   if (!line) return;
   if (!isSystemPrompt && /^(exit|quit|bye)$/i.test(line)) process.exit(0);
   // Plain requests go to the agent, which picks the tools itself.
-  if (!isSystemPrompt && !line.startsWith('/')) return startAgent(line);
+  if (!isSystemPrompt && !line.startsWith('/')) return startAgent(line, '', readOnly);
 
   // Refresh System Instructions & Model
   SYSTEM_INSTRUCTIONS = getSystemInstructions();
