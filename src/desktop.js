@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { cleanEnv } from './safety.js';
+import { childEnv as cleanEnv } from './tools.js';
 
 export const OPENSKY_COMMIT = '7ffd88b';
 export const openskyDir = (env = process.env) => env.OPENSKY_DIR || path.join(os.homedir(), '.bex', 'opensky');
@@ -32,7 +32,7 @@ export async function setup(dir = openskyDir()) {
   for (const [command, args] of steps) {
     // npm is a .cmd script on Windows and needs the shell there.
     const shell = process.platform === 'win32' && command === 'npm';
-    if (await run(command, shell ? args.map(a => `"${a}"`) : args, { env: cleanEnv(), shell })) throw new Error(`Setup failed at: ${command} ${args[0]}`);
+    if (await run(command, shell ? args.map(a => `"${a}"`) : args, { env: cleanEnv(), shell, cwd: os.homedir() })) throw new Error(`Setup failed at: ${command} ${args[0]}`);
   }
   return `Opensky installed in ${dir}`;
 }
