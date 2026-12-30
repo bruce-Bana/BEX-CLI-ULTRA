@@ -14,9 +14,9 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-node -e "process.exit(Number(process.versions.node.split('.')[0])>=20?0:1)"
+node -e "process.exit(Number(process.versions.node.split('.')[0])>=22?0:1)"
 if errorlevel 1 (
-  echo [ERROR] BEX requires Node.js 20 or newer.
+  echo [ERROR] BEX requires Node.js 22 or newer.
   pause
   exit /b 1
 )

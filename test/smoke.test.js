@@ -2,41 +2,24 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 
-const root = process.cwd();
+const root = path.join(import.meta.dirname, '..');
+const read = (file) => fs.readFileSync(path.join(root, file), 'utf8');
 
-test('package metadata is valid and uses ESM', () => {
-  const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
-  assert.equal(pkg.type, 'module');
-  assert.ok(pkg.scripts?.start, 'start script should exist');
+test('the entry point runs', () => {
+  const version = execFileSync(process.execPath, [path.join(root, 'index.js'), '--version'], { encoding: 'utf8' }).trim();
+  assert.equal(version, JSON.parse(read('package.json')).version);
 });
 
-test('entry point exists and parses', () => {
-  const entry = path.join(root, 'index.js');
-  assert.ok(fs.existsSync(entry), 'index.js should exist');
-  const source = fs.readFileSync(entry, 'utf8');
-  assert.match(source, /handleInput/);
-  assert.match(source, /\/task/);
-  assert.match(source, /\/checkpoint/);
-  assert.match(source, /\/permissions/);
-  assert.match(source, /approveShellCommand/);
-});
-
-test('installer and launcher exist', () => {
-  assert.ok(fs.existsSync(path.join(root, 'install.bat')));
-  assert.ok(fs.existsSync(path.join(root, 'run.bat')));
-});
-
-test('agent profiles and skills are present', () => {
-  assert.ok(fs.existsSync(path.join(root, 'AGENTS.md')));
-  assert.ok(fs.existsSync(path.join(root, '.bex', 'agents', 'code-reviewer.md')));
-  assert.ok(fs.existsSync(path.join(root, '.bex', 'skills', 'code-review', 'SKILL.md')));
+test('everything the package needs is published and present', () => {
+  for (const file of JSON.parse(read('package.json')).files) assert.ok(fs.existsSync(path.join(root, file)), file);
+  for (const file of ['install.bat', 'run.bat', 'AGENTS.md', '.bex/agents/code-reviewer.md', '.bex/skills/code-review/SKILL.md']) {
+    assert.ok(fs.existsSync(path.join(root, file)), file);
+  }
 });
 
 test('secret files are ignored', () => {
-  const ignore = fs.readFileSync(path.join(root, '.gitignore'), 'utf8');
-  assert.match(ignore, /\.env/);
-  assert.match(ignore, /node_modules/);
+  assert.match(read('.gitignore'), /^\.env$/m);
+  assert.match(read('.gitignore'), /node_modules/);
 });
-
-// CI rerun after shell-approval syntax correction.
